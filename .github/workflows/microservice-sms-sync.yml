@@ -145,5 +145,5 @@ jobs:
             microservice/stashr-sms-sync.apk
             microservice/stashr-sms-sync-update.json
             microservice/stashr-sms-sync-build-info.txt
-          make_latest: true
+          make_latest: "false"
           fail_on_unmatched_files: true
