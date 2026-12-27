@@ -14,10 +14,10 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: stashr-where-release
+  group: check-signed
   cancel-in-progress: false
 
 jobs:
@@ -33,6 +33,7 @@ jobs:
         with:
           repository: Tanushh18/stashr-Home-Automation
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.releaseNotes }}
           persist-credentials: false
 
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
@@ -78,87 +79,8 @@ jobs:
           echo "Building Stashr Location $APP_VERSION (versionCode $VERSION_CODE)"
 
       - name: Unit tests
-        run: ./gradlew testDebugUnitTest --no-daemon
+        run: ./gradlew testDebugUnitTest -PmyDevices=true --no-daemon
 
-      - name: Build signed release APK
-        shell: bash
-        env:
-          APP_VERSION: ${{ steps.release.outputs.app_version }}
-          VERSION_CODE: ${{ steps.release.outputs.version_code }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          ./gradlew assembleRelease --no-daemon \
-            -PwhereVersionName="$APP_VERSION" -PwhereVersionCode="$VERSION_CODE" \
-            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/stashr-upload.jks" \
-            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
-            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
-            -Pandroid.injected.signing.key.password="$KEY_PASSWORD"
-
-      - name: Create update manifest and verify APK
-        id: manifest
-        shell: bash
-        env:
-          APP_VERSION: ${{ steps.release.outputs.app_version }}
-          VERSION_CODE: ${{ steps.release.outputs.version_code }}
-          RELEASE_NOTES: ${{ steps.release.outputs.release_notes }}
-        run: |
-          APK=$(find app/build/outputs/apk/release -name '*.apk' -type f | head -n 1)
-          test -n "$APK" || { echo "::error::Gradle did not produce an APK"; exit 1; }
-          cp "$APK" stashr-where.apk
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)
-          test -n "$APKSIGNER" || { echo "::error::Android apksigner was not found"; exit 1; }
-          "$APKSIGNER" verify --verbose stashr-where.apk
-          SHA256=$(sha256sum stashr-where.apk | cut -d ' ' -f 1)
-          SIZE=$(stat -c '%s' stashr-where.apk)
-          export SHA256 SIZE
-          node - <<'NODE'
-          const fs = require("fs");
-          fs.writeFileSync("stashr-where-update.json", JSON.stringify({
-            packageName: "com.tanush.stashr.where",
-            version: process.env.APP_VERSION,
-            versionCode: Number(process.env.VERSION_CODE),
-            sha256: process.env.SHA256,
-            sizeBytes: Number(process.env.SIZE),
-            releaseNotes: process.env.RELEASE_NOTES,
-            builtAt: new Date().toISOString(),
-            commit: process.env.GITHUB_SHA
-          }, null, 2) + "\n");
-          NODE
-          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: stashr-where-v${{ steps.release.outputs.version_code }}
-          path: |
-            where-app/stashr-where.apk
-            where-app/stashr-where-update.json
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Publish as a GitHub Release (not "latest")
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          tag_name: ${{ steps.release.outputs.tag }}
-          name: Stashr Location ${{ steps.release.outputs.app_version }} (build ${{ steps.release.outputs.version_code }})
-          body: |
-            ${{ steps.release.outputs.release_notes }}
-
-            - Package: `com.tanush.stashr.where`
-            - Android versionCode: ${{ steps.release.outputs.version_code }}
-            - SHA-256: ${{ steps.manifest.outputs.sha256 }}
-            - Published by GitHub Actions from commit ${{ github.sha }}
-
-            Installed copies offer the update on the main screen (Android asks for one tap).
-          files: |
-            where-app/stashr-where.apk
-            where-app/stashr-where-update.json
-          make_latest: "false"
-          fail_on_unmatched_files: true
-
-      # The second app, "my devices" (no location): built after the first one, which is already published.
       - name: Build and describe the "my devices" APK
         shell: bash
         env:
@@ -194,14 +116,21 @@ jobs:
           }, null, 2) + "\n");
           NODE
 
-      - name: Publish the "my devices" release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+      - name: Family app
+        run: |
+          cp app/build/outputs/apk/release/*.apk /tmp/keep.apk 2>/dev/null || true
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon
+          AAPT=$(find "$ANDROID_HOME/build-tools" -type f -name aapt2 | sort -V | tail -n 1)
+          "$AAPT" dump permissions app/build/outputs/apk/debug/*.apk | tee /tmp/p.txt
+          ! grep -q USE_BIOMETRIC /tmp/p.txt
+          "$AAPT" dump permissions stashr-where-devices.apk | grep USE_BIOMETRIC
+      - name: Upload build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          tag_name: stashr-where-devices-v${{ steps.release.outputs.app_version }}-build-${{ steps.release.outputs.version_code }}
-          name: Stashr Where (my devices) ${{ steps.release.outputs.app_version }} (build ${{ steps.release.outputs.version_code }})
-          body: ${{ steps.release.outputs.release_notes }}
-          files: |
+          name: stashr-where-v${{ steps.release.outputs.version_code }}
+          path: |
             where-app/stashr-where-devices.apk
             where-app/stashr-where-devices-update.json
-          make_latest: "false"
-          fail_on_unmatched_files: true
+          if-no-files-found: error
+          retention-days: 30
+
